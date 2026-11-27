@@ -47,6 +47,7 @@
 #include <shlwapi.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <stdbool.h>
 
@@ -807,6 +808,8 @@ BOOL is_ptraced(void)
     return !!pid;
 }
 
+static DWORD WINAPI speedhack_thread(void *arg);
+
 int main(int argc, char *argv[])
 {
     HANDLE wait_handle = INVALID_HANDLE_VALUE;
@@ -892,8 +895,11 @@ int main(int argc, char *argv[])
     }
 
     if (game_process)
+    {
         NtSetInformationProcess( GetCurrentProcess(), 1000 /* ProcessWineMakeProcessSystem */,
                                  &wait_handle, sizeof(HANDLE *) );
+        CreateThread(NULL, 0, speedhack_thread, child, 0, NULL);
+    }
 
     if(wait_handle != INVALID_HANDLE_VALUE)
     {
@@ -951,4 +957,211 @@ int main(int argc, char *argv[])
     }
 
     return rc;
+}
+
+
+/*
+ * Speedhack thread and hooks
+ */
+
+static bool speedhack_enabled = false;
+static bool speedhack_keys_enabled = true;
+static double speedhack_multiplier = 2.5;
+static unsigned int speedhack_activation_key = VK_PRIOR;
+static unsigned int speedhack_activation_key_2 = 0;
+static unsigned int speedhack_activation_key_3 = 0;
+static unsigned int speedhack_activation_key_4 = 0;
+static bool speedhack_toggle = false;
+
+/*
+ * Read settings from the proton python wrapper that are passed in via
+ * the ENV vars.
+ *
+ * SPEEDHACK_SPEED:  (double) Determines the speed of the speedhack
+ * SPEEDHACK_TOGGLE: (bool) Turns on/off Toggle or Hold mode.
+ * SPEEDHACK_KEYS:   (int) Up to 4 keycodes that activate/deactivate the hack.
+ */
+static void speedhack_setup_env(void)
+{
+    const char *speed;
+    const char *toggle;
+    const char *keys;
+
+    WINE_TRACE("Checking ENV\n");
+
+    speed = getenv("SPEEDHACK_SPEED");
+    if (speed && *speed)
+    {
+        WINE_TRACE("SPEEDHACK_SPEED: %s\n", speed);
+        speedhack_multiplier = strtod(speed, NULL);
+    }
+
+    toggle = getenv("SPEEDHACK_TOGGLE");
+    if (toggle && *toggle)
+    {
+        WINE_TRACE("SPEEDHACK_TOGGLE: %s\n", toggle);
+        speedhack_toggle = strtoul(toggle, NULL, 10) != 0;
+    }
+
+    keys = getenv("SPEEDHACK_KEYS");
+    if (keys && *keys)
+    {
+        unsigned long key_value = strtoul(keys, NULL, 10);
+        WINE_TRACE("SPEEDHACK_KEYS: %s\n", keys);
+        speedhack_activation_key = key_value & 0xFF;
+        speedhack_activation_key_2 = (key_value >> 8) & 0xFF;
+        speedhack_activation_key_3 = (key_value >> 16) & 0xFF;
+        speedhack_activation_key_4 = (key_value >> 24) & 0xFF;
+    }
+}
+
+/*
+ * Handle SIGUSR1 payload received via sigqueue (forwarded from ntdll Unix side).
+ *
+ * Bit 0: Flag to indicate if toggle is being updated
+ * Bit 1: Value of toggle if updated
+ * Bit 2: Toggles on and off the speedhack if 1
+ * Bit 3: Toggles on and off keyboard input for the speedhack
+ * Bit 4: Flag to indicate if speed is being updated
+ * Bit 5+: Speed value as an integer (multiplied by 10)
+ */
+static void speedhack_handle_speed_toggle_signal(ULONG sig_value)
+{
+    unsigned int update_toggle = sig_value & 1;
+    unsigned int toggle_value = (sig_value >> 1) & 1;
+    unsigned int toggle_speedhack = (sig_value >> 2) & 1;
+    unsigned int toggle_keys = (sig_value >> 3) & 1;
+    unsigned int update_speed = (sig_value >> 4) & 1;
+    unsigned int speed_value = (sig_value >> 5);
+
+    WINE_TRACE("Received signal to update speed/toggle settings.\n");
+
+    if (update_toggle > 0)
+    {
+        WINE_TRACE("Changing Toggle To: %u\n", toggle_value);
+        speedhack_toggle = toggle_value != 0;
+    }
+
+    if (update_speed > 0)
+    {
+        WINE_TRACE("Changing Speed To: %u\n", speed_value);
+        speedhack_multiplier = speed_value / 10.0;
+    }
+
+    if (toggle_keys > 0)
+    {
+        speedhack_keys_enabled = !speedhack_keys_enabled;
+    }
+
+    if (toggle_speedhack > 0)
+    {
+        WINE_TRACE("Toggling Speedhack\n");
+        if (!speedhack_enabled)
+        {
+            wine_update_speedhack_multiplier((ULONG)(speedhack_multiplier * 10));
+            speedhack_enabled = true;
+        }
+        else
+        {
+            wine_update_speedhack_multiplier(10);
+            speedhack_enabled = false;
+        }
+    }
+}
+
+/*
+ * Handle SIGUSR2 payload received via sigqueue to update activation keys.
+ */
+static void speedhack_handle_key_signal(ULONG sig_value)
+{
+    WINE_TRACE("Received signal to update activation key.\n");
+    speedhack_activation_key = sig_value & 0xFF;
+    speedhack_activation_key_2 = (sig_value >> 8) & 0xFF;
+    speedhack_activation_key_3 = (sig_value >> 16) & 0xFF;
+    speedhack_activation_key_4 = (sig_value >> 24) & 0xFF;
+}
+
+static bool speedhack_key_pressed(void)
+{
+    bool pressed = true;
+
+    if (speedhack_activation_key != 0)
+        pressed = pressed && (GetAsyncKeyState(speedhack_activation_key) != 0);
+
+    if (speedhack_activation_key_2 != 0)
+        pressed = pressed && (GetAsyncKeyState(speedhack_activation_key_2) != 0);
+
+    if (speedhack_activation_key_3 != 0)
+        pressed = pressed && (GetAsyncKeyState(speedhack_activation_key_3) != 0);
+
+    if (speedhack_activation_key_4 != 0)
+        pressed = pressed && (GetAsyncKeyState(speedhack_activation_key_4) != 0);
+
+    if (!speedhack_activation_key && !speedhack_activation_key_2 &&
+        !speedhack_activation_key_3 && !speedhack_activation_key_4)
+    {
+        pressed = false;
+    }
+
+    return pressed;
+}
+
+static DWORD WINAPI speedhack_thread(void *arg)
+{
+    bool key_pressed = false;
+    bool last_key_pressed = false; /* Used to only trigger on initial press of key for toggle */
+
+    WINE_TRACE("Speedhack thread!\n");
+
+    speedhack_setup_env();
+    wine_speedhack_setup_signals();
+
+    do
+    {
+        ULONG sig1_val = 0, sig2_val = 0, sig_flags = 0;
+
+        wine_speedhack_poll_signals(&sig1_val, &sig2_val, &sig_flags);
+        if (sig_flags & 1)
+            speedhack_handle_speed_toggle_signal(sig1_val);
+        if (sig_flags & 2)
+            speedhack_handle_key_signal(sig2_val);
+
+        key_pressed = speedhack_key_pressed();
+
+        if (speedhack_keys_enabled)
+        {
+            if (speedhack_toggle)
+            {
+                if (!speedhack_enabled && key_pressed && !last_key_pressed)
+                {
+                    wine_update_speedhack_multiplier((ULONG)(speedhack_multiplier * 10));
+                    speedhack_enabled = true;
+                }
+                else if (speedhack_enabled && key_pressed && !last_key_pressed)
+                {
+                    wine_update_speedhack_multiplier(10);
+                    speedhack_enabled = false;
+                }
+            }
+            else
+            {
+                if (!speedhack_enabled && key_pressed)
+                {
+                    wine_update_speedhack_multiplier((ULONG)(speedhack_multiplier * 10));
+                    speedhack_enabled = true;
+                }
+                else if (speedhack_enabled && !key_pressed)
+                {
+                    wine_update_speedhack_multiplier(10);
+                    speedhack_enabled = false;
+                }
+            }
+        }
+
+        last_key_pressed = key_pressed;
+
+        Sleep(50);
+    } while (1);
+
+    return 0;
 }
